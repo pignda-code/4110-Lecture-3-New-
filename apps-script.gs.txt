@@ -1,0 +1,164 @@
+/**
+ * SETUP
+ * 1. Go to sheets.google.com, create a new Google Sheet, name it e.g. "Lecture 3 Results".
+ * 2. In the Sheet: Extensions -> Apps Script. Delete any starter code and paste this whole file.
+ * 3. Set your Gemini API key as a SCRIPT PROPERTY (not in this code — keeps it out of anything
+ *    you might ever paste/share):
+ *      - Click the gear icon (Project Settings) in the left sidebar.
+ *      - Scroll to "Script Properties" -> "Add script property".
+ *      - Property: GEMINI_API_KEY   Value: <paste your Gemini API key>
+ *      - Save.
+ * 4. Click Deploy -> New deployment -> type "Web app".
+ *    - Execute as: Me
+ *    - Who has access: Anyone
+ * 5. Copy the Web App URL it gives you. Paste it into CONFIG.BACKEND_ENDPOINT in index.html.
+ * 6. Re-deploy (Deploy -> Manage deployments -> Edit -> New version) any time you change this file
+ *    OR the Script Property.
+ *
+ * This one Web App does TWO jobs, both via POST:
+ *  - action: "generate" -> proxies a prompt to Gemini server-side and returns the text.
+ *            The real API key never reaches the student's browser, and because the request
+ *            comes from Google's own Apps Script servers (not the student's ISP), this also
+ *            avoids the "user location not supported" error some students hit on certain
+ *            Hong Kong networks when calling Gemini directly from the browser.
+ *  - action: "log" (or no action, for backward compatibility) -> appends one row per student
+ *            submission to the "Results" sheet.
+ *  - GET (no action needed) -> returns all logged rows as JSON, for the instructor dashboard.
+ *            Requires ?passcode=YOURCODE matching CHECK_PASSCODE below.
+ *
+ * Keep CHECK_PASSCODE in sync with CONFIG.INSTRUCTOR_PASSCODE in index.html, and
+ * APP_TOKEN in sync with CONFIG.APP_TOKEN in index.html.
+ *
+ * NOTE ON "AI-Copy Likelihood": this is a heuristic flag the AI assigns per open-ended
+ * answer (0-5, logged and averaged into its own column), meant to highlight answers worth
+ * a human look — not proof of anything. Treat it as a prompt to review the student's actual
+ * written answer yourself (visible in the "Slide Open Answers (JSON)" column), not a verdict.
+ */
+
+const SHEET_NAME = "Results";
+const CHECK_PASSCODE = "cuhk2026"; // should match CONFIG.INSTRUCTOR_PASSCODE in index.html
+const APP_TOKEN = "cuhk-fina4110-l3-2026"; // should match CONFIG.APP_TOKEN in index.html
+
+function doPost(e) {
+  const data = JSON.parse(e.postData.contents);
+
+  if (data.action === "generate") {
+    return jsonOut_(handleGenerate_(data));
+  }
+
+  // action === "log", or missing (older client) — log a student submission
+  const sheet = getSheet_();
+  ensureHeader_(sheet);
+  sheet.appendRow([
+    new Date(),
+    data.classCode || "",
+    data.idLast3 || "",
+    data.chapter || "",
+    data.startTime ? new Date(data.startTime) : "",
+    data.endTime ? new Date(data.endTime) : "",
+    data.totalTimeSec || 0,
+    data.mcAccuracy || 0,
+    data.interactiveScoreAvg ?? "",
+    data.aiCopyScoreAvg ?? "",
+    JSON.stringify(data.slideResults || []),
+    JSON.stringify(data.slideOpen || [])
+  ]);
+  return jsonOut_({ ok: true });
+}
+
+function handleGenerate_(data) {
+  if (data.token !== APP_TOKEN) {
+    return { error: "Unauthorized (bad app token)." };
+  }
+  const prompt = data.prompt || "";
+  const model = data.model || "gemini-3.5-flash-lite";
+  if (!prompt) return { error: "No prompt provided." };
+
+  const apiKey = PropertiesService.getScriptProperties().getProperty("GEMINI_API_KEY");
+  if (!apiKey) {
+    return { error: "No GEMINI_API_KEY set. In Apps Script: gear icon -> Script Properties -> add GEMINI_API_KEY." };
+  }
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+  const options = {
+    method: "post",
+    contentType: "application/json",
+    payload: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+    muteHttpExceptions: true
+  };
+
+  try {
+    const res = UrlFetchApp.fetch(url, options);
+    const json = JSON.parse(res.getContentText());
+    if (json.error) {
+      return { error: json.error.message || JSON.stringify(json.error) };
+    }
+    const text = json && json.candidates && json.candidates[0] && json.candidates[0].content
+      && json.candidates[0].content.parts && json.candidates[0].content.parts[0]
+      ? json.candidates[0].content.parts[0].text
+      : null;
+    if (text) return { text: text.trim() };
+    const finishReason = json && json.candidates && json.candidates[0] ? json.candidates[0].finishReason : null;
+    return { error: finishReason ? `No text returned (finishReason: ${finishReason})` : "No response from Gemini." };
+  } catch (err) {
+    return { error: "Could not reach Gemini: " + err.message };
+  }
+}
+
+function doGet(e) {
+  const providedPasscode = e.parameter.passcode || "";
+  if (providedPasscode !== CHECK_PASSCODE) {
+    return jsonOut_({ error: "Unauthorized" });
+  }
+  const sheet = getSheet_();
+  const rows = sheet.getDataRange().getValues();
+  if (rows.length < 2) {
+    return jsonOut_([]);
+  }
+  const header = rows[0];
+  const out = rows.slice(1).map(row => {
+    const obj = {};
+    header.forEach((h, i) => (obj[h] = row[i]));
+    return {
+      submittedAt: obj["Submitted At"],
+      classCode: obj["Class Code"],
+      idLast3: obj["ID (last 3)"],
+      chapter: obj["Chapter"],
+      totalTimeSec: obj["Total Time (sec)"],
+      mcAccuracy: obj["MC Accuracy (%)"],
+      interactiveScoreAvg: obj["Interactive Score (avg /5)"],
+      aiCopyScoreAvg: obj["AI-Copy Likelihood (avg /5)"],
+      slideResults: safeParse_(obj["Slide Results (JSON)"]),
+      slideOpen: safeParse_(obj["Slide Open Answers (JSON)"]),
+      endTime: obj["End Time"] ? 1 : 0
+    };
+  });
+  return jsonOut_(out);
+}
+
+function getSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) sheet = ss.insertSheet(SHEET_NAME);
+  return sheet;
+}
+
+function ensureHeader_(sheet) {
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow([
+      "Submitted At", "Class Code", "ID (last 3)", "Chapter",
+      "Start Time", "End Time", "Total Time (sec)", "MC Accuracy (%)",
+      "Interactive Score (avg /5)", "AI-Copy Likelihood (avg /5)",
+      "Slide Results (JSON)", "Slide Open Answers (JSON)"
+    ]);
+  }
+}
+
+function safeParse_(s) {
+  try { return JSON.parse(s); } catch (e) { return []; }
+}
+
+function jsonOut_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
